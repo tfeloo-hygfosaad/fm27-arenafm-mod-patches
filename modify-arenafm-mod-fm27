@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+"""Reapply ArenaFM Manager fixes and open the manager in the FM27 prefix.
+
+    python modify-arenafm-mod-fm27 apply-patches [manager-folder]
+    python modify-arenafm-mod-fm27 start-manager
+
+apply-patches uses the Linux install below when no folder is given.
+Pass the ArenaFM Manager folder on any other machine. start-manager is the
+Linux Proton prefix only.
+"""
+
+"""Re-apply the modified-RPL-rules prompt to an installed ArenaFM Manager.
+
+The manager refuses to build coefficient tables when a save's RPL rules are not
+an exact audited 05A or v01K file. This leaves that check in place. On the
+matching error it asks whether the save uses a modified copy of those rules,
+and continues only if you accept.
+
+Run it again after each Manager update, from this repository:
+
+    python manager/tools/patch_modified_rpl_rules.py
+
+Point it at a different install if the folder changed:
+
+    python manager/tools/patch_modified_rpl_rules.py "D:\\path\\to\\ArenaFM Manager Windows"
+
+Nothing is written when the export code no longer has the same shape. Close
+the manager and open it again after a successful run.
+"""
+import argparse
+import os
+import py_compile
+import re
+import shutil
+import sys
+from pathlib import Path
+
+MARKER = "arenafm-modified-rules-patch"
+INSTALL_CANDIDATES = (
+    Path("/home/tfeloo/Downloads/FM27/ArenaFM-Manager-0.1.29-Windows-x64-QA/ArenaFM Manager Windows"),
+    Path(r"C:\Users\tfelo\Downloads\FM27\ArenaFM-Manager-0.1.29-Windows-x64-QA\ArenaFM Manager Windows"),
+)
+DEFAULT_ROOT = next((path for path in INSTALL_CANDIDATES if path.is_dir()), INSTALL_CANDIDATES[0])
+HOOK_NAME = "modified_rules_hook.py"
+
+HOOK = r'''"""Continue one table export after the user accepts modified RPL rules."""
+import datetime
+import hashlib
+import struct
+
+# arenafm-modified-rules-patch
+PATCH_ID = "modified-rpl-rules-2"
+MISMATCHES = (
+    "The active RPL rules do not match the verified 05A/v01K variant",
+    "The prepared RPL rules are not a verified variant",
+)
+NOTICE = "Выгрузка продолжена: правила РПЛ не из проверенного файла 05A/v01K."
+# Audited v01K block length. Used only when several known lengths still look like a season.
+PREFERRED_RULE_SIZE = 197158
+
+
+def accepted(exc):
+    return any(item in str(exc) for item in MISMATCHES)
+
+
+def decline_message(combined):
+    line = next((item for item in reversed(combined.splitlines()) if any(text in item for text in MISMATCHES)), "")
+    if line.startswith("ValueError: "):
+        line = line[len("ValueError: "):]
+    return "Не удалось выгрузить таблицы. ValueError: " + (line or MISMATCHES[0])
+
+
+def _fm_date(data, offset):
+    packed_day, year = struct.unpack_from("<HH", data, offset)
+    day = packed_day & 0x1ff
+    if not 2025 <= year < 2400 or not 1 <= day <= 366:
+        return None
+    date = datetime.date(year, 1, 1) + datetime.timedelta(days=day - 1)
+    if date.year != year:
+        return None
+    return date
+
+
+def unverified_boundaries(comp, start, today=None):
+    """Find season dates when the rules block is not an audited length."""
+    from publish_rpl_rules import RULES
+    known_sizes = {size for size, _digest in (*RULES, *RULES.values())}
+    found = []
+    limit = len(comp) - 86
+    for after in range(start + 1000, limit):
+        first = _fm_date(comp, after + 64)
+        if first is None:
+            continue
+        last = _fm_date(comp, after + 68)
+        upcoming = _fm_date(comp, after + 82)
+        if last is None or upcoming is None:
+            continue
+        if not first < last < upcoming or last.year != first.year + 1:
+            continue
+        found.append((after - start, after, first, last, upcoming))
+    if today is not None:
+        fitting = [row for row in found if row[2].year - 1 <= today.year <= row[4].year and today < row[4]]
+        if fitting:
+            found = fitting
+    if not found:
+        raise ValueError("Сезон в изменённых правилах РПЛ не удалось прочитать")
+    size, after, first, last, upcoming = min(
+        found, key=lambda row: (0 if row[0] in known_sizes else 1, abs(row[0] - PREFERRED_RULE_SIZE)))
+    other = after + 86
+    rule_hash = hashlib.sha256(comp[start:after]).hexdigest()
+    hash_next = None
+    fallback = None
+    for n_next, digest in sorted(RULES.values(), key=lambda item: abs(item[0] - size)):
+        if other + n_next > len(comp):
+            continue
+        actual = hashlib.sha256(comp[other:other + n_next]).hexdigest()
+        if actual == digest:
+            hash_next = actual
+            break
+        if fallback is None:
+            fallback = actual
+    if hash_next is None:
+        hash_next = fallback if fallback is not None else hashlib.sha256(comp[other:]).hexdigest()
+    return first, last, upcoming, rule_hash, hash_next
+
+
+def ask_modified_rules(combined):
+    import tkinter as tk
+    message = decline_message(combined) + "\n\nНажмите «Продолжить», если вы используете модифицированную версию этих правил."
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    dialog = tk.Toplevel(root)
+    dialog.title("Правила РПЛ")
+    dialog.attributes("-topmost", True)
+    dialog.resizable(False, False)
+    chosen = {"ok": False}
+    tk.Label(dialog, text=message, justify="left", wraplength=460, padx=18, pady=14).pack()
+    row = tk.Frame(dialog)
+    row.pack(pady=(0, 14))
+
+    def accept():
+        chosen["ok"] = True
+        dialog.destroy()
+
+    def decline(_event=None):
+        dialog.destroy()
+
+    tk.Button(row, text="Продолжить", width=16, command=accept).pack(side="left", padx=8)
+    cancel = tk.Button(row, text="Отмена", width=16, command=decline)
+    cancel.pack(side="left", padx=8)
+    dialog.protocol("WM_DELETE_WINDOW", decline)
+    dialog.bind("<Escape>", decline)
+    dialog.update_idletasks()
+    width, height = dialog.winfo_reqwidth(), dialog.winfo_reqheight()
+    dialog.geometry(f"{width}x{height}+{(dialog.winfo_screenwidth()-width)//2}+{(dialog.winfo_screenheight()-height)//2}")
+    cancel.focus_set()
+    dialog.grab_set()
+    root.wait_window(dialog)
+    root.destroy()
+    return chosen["ok"]
+'''
+
+SEASON_BLOCK = re.compile(
+    r"(?P<indent>[ \t]*)comp=entry\((?P<q>['\"])comp_130486(?P=q)\)\r?\n"
+    r"(?P=indent)first,last,upcoming,rule_hash,hash_next=boundaries\(comp,\s*49\)\r?\n"
+    r"(?P=indent)db=entry\((?P=q)game_db(?P=q)\)\r?\n"
+    r"(?P=indent)today=fm_date\(db,\s*50\)\r?\n"
+    r"(?:(?P=indent)#[^\n]*\r?\n)?"
+    r"(?P=indent)if not first\.year-1<=today\.year<=upcoming\.year or today>=upcoming:"
+    r"raise ValueError\((?P=q)Unsupported RPL season date(?P=q)\)\r?\n"
+)
+EXPORT_JOB = re.compile(
+    r"(?P<indent>[ \t]*)env = dict\(os\.environ,FM27_GAME=str\(game\),PYTHONDONTWRITEBYTECODE=(?P<q>['\"])1(?P=q)\)\r?\n"
+    r"[ \t]*job = subprocess\.run\(\[sys\.executable,(?P=q)-I(?P=q),(?P=q)-B(?P=q),str\(WORKER\),str\(source\),str\(original\),str\(temp\),digest\],\r?\n"
+    r"[ \t]*env=env,capture_output=True,encoding=(?P=q)utf-8(?P=q),errors=(?P=q)replace(?P=q),\r?\n"
+    r"[ \t]*creationflags=getattr\(subprocess,(?P=q)CREATE_NO_WINDOW(?P=q),0\)\)\r?\n"
+    r"(?P=indent)if job\.returncode:\r?\n"
+    r"[ \t]*detail=\(job\.stderr or job\.stdout\)\.splitlines\(\)\r?\n"
+    r"[ \t]*raise ValueError\((?P=q)Не удалось выгрузить таблицы\. (?P=q)\+\(detail\[-1\] if detail else (?P=q)Ошибка экспортёра\.(?P=q)\)\)\r?\n"
+)
+SUCCESS = re.compile(
+    r"(?P<indent>[ \t]*)return (?P<q>['\"])Таблицы подготовлены для (?P=q)\+original\.name\+(?P=q) \((?P=q)\+rules\[(?P=q)gameDate(?P=q)\]\+(?P=q)\)\.(?P=q)"
+)
+
+
+class LayoutError(Exception):
+    pass
+
+
+def read_text(path):
+    data = path.read_bytes()
+    newline = "\r\n" if b"\r\n" in data else "\n"
+    return data.decode("utf-8").replace("\r\n", "\n"), newline
+
+
+def write_text(path, text, newline):
+    if newline == "\r\n":
+        text = text.replace("\n", "\r\n")
+    path.write_bytes(text.encode("utf-8"))
+
+
+def release_dir(target):
+    target = Path(target)
+    if (target / "qa_display.py").is_file() and (target / "russia_export" / "publish_rpl_rules.py").is_file():
+        return target
+    pointer = target / "manager-active.txt"
+    if pointer.is_file():
+        version = pointer.read_text(encoding="utf-8").strip()
+        chosen = target / "manager-releases" / version
+        if (chosen / "qa_display.py").is_file():
+            return chosen
+        raise LayoutError(f"manager-active.txt points at {version}, and that release has no qa_display.py")
+    base = target / "app"
+    if (base / "qa_display.py").is_file():
+        return base
+    raise LayoutError(f"No Manager release found at {target}")
+
+
+def already_patched(publish, worker, display):
+    ours = MARKER in publish and "ARENAFM_ACCEPT_UNVERIFIED_RULES" in worker and "_modified_rules_hook" in display
+    older = (
+        "accept_unverified" in publish
+        and "ARENAFM_ACCEPT_UNVERIFIED_RULES" in worker
+        and "ask_modified_rules" in display
+    )
+    return ours, older
+
+
+def patch_publish(text):
+    if not SEASON_BLOCK.search(text):
+        raise LayoutError("publish_rpl_rules.py no longer reads the current season with boundaries(comp, 49) and then the game date.")
+    if len(SEASON_BLOCK.findall(text)) != 1:
+        raise LayoutError("publish_rpl_rules.py has more than one current-season boundaries(comp, 49) block.")
+    if "def extract(save, accept_unverified=False):" not in text:
+        updated, count = re.subn(r"(?m)^def extract\(save\):$", "def extract(save, accept_unverified=False):", text, count=1)
+        if count != 1:
+            raise LayoutError("publish_rpl_rules.py has no def extract(save) to extend.")
+        text = updated
+
+    def repl(match):
+        indent = match.group("indent")
+        inner = indent + "    "
+        deeper = inner + "    "
+        return (
+            f"{indent}comp=entry('comp_130486')\n"
+            f"{indent}# {MARKER}\n"
+            f"{indent}notice=None\n"
+            f"{indent}try:\n"
+            f"{inner}first,last,upcoming,rule_hash,hash_next=boundaries(comp,49)\n"
+            f"{indent}except ValueError as exc:\n"
+            f"{inner}from modified_rules_hook import NOTICE, accepted, unverified_boundaries\n"
+            f"{inner}if not accept_unverified or not accepted(exc):\n"
+            f"{deeper}raise\n"
+            f"{inner}db=entry('game_db')\n"
+            f"{inner}today=fm_date(db,50)\n"
+            f"{inner}first,last,upcoming,rule_hash,hash_next=unverified_boundaries(comp,49,today)\n"
+            f"{inner}notice=NOTICE\n"
+            f"{indent}else:\n"
+            f"{inner}db=entry('game_db')\n"
+            f"{inner}today=fm_date(db,50)\n"
+            f"{indent}# allow the displayed current season between its final and next season opening\n"
+            f"{indent}if not first.year-1<=today.year<=upcoming.year or today>=upcoming:raise ValueError('Unsupported RPL season date')\n"
+        )
+
+    text = SEASON_BLOCK.sub(repl, text, count=1)
+    if "rulesVerified" in text:
+        return text
+    updated, count = re.subn(
+        r"(['\"]seasons['\"]:\s*seasons)(\s*\})",
+        r"\1,'rulesVerified':notice is None,**({'rulesNotice':notice} if notice else {})\2",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise LayoutError("publish_rpl_rules.py no longer returns a seasons field, so the notice cannot be attached.")
+    return updated
+
+
+def patch_worker(text):
+    if not re.search(r"(?m)^import os$", text):
+        updated, count = re.subn(r"(?m)^import json$", "import json\nimport os", text, count=1)
+        if count != 1:
+            raise LayoutError("worker.py no longer starts from import json, so os could not be imported.")
+        text = updated
+    def repl(match):
+        indent = match.group("indent")
+        return f'{indent}rules = extract(source, accept_unverified=os.environ.get("ARENAFM_ACCEPT_UNVERIFIED_RULES") == "1")  # {MARKER}'
+
+    updated, count = re.subn(
+        r"(?m)^(?P<indent>[ \t]*)rules = extract\(source\)\s*$",
+        repl,
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise LayoutError("worker.py no longer calls extract(source) on its own line.")
+    return updated
+
+
+def patch_display(text):
+    if not re.search(r"(?m)^WORKER = Path\(__file__\)\.parent / ['\"]russia_export['\"] / ['\"]worker\.py['\"]$", text):
+        raise LayoutError("qa_display.py no longer defines WORKER next to russia_export/worker.py.")
+    if "_modified_rules_hook" not in text:
+        helper = (
+            "\n\ndef _modified_rules_hook():\n"
+            f"    \"\"\"{MARKER}\"\"\"\n"
+            "    import importlib.util\n"
+            "    path = WORKER.parent / \"modified_rules_hook.py\"\n"
+            "    spec = importlib.util.spec_from_file_location(\"modified_rules_hook\", path)\n"
+            "    module = importlib.util.module_from_spec(spec)\n"
+            "    spec.loader.exec_module(module)\n"
+            "    return module\n"
+        )
+        updated, count = re.subn(
+            r"(?m)^(WORKER = Path\(__file__\)\.parent / ['\"]russia_export['\"] / ['\"]worker\.py['\"])$",
+            r"\1" + helper,
+            text,
+            count=1,
+        )
+        if count != 1:
+            raise LayoutError("qa_display.py worker path could not take the dialog helper.")
+        text = updated
+    if not EXPORT_JOB.search(text):
+        raise LayoutError("qa_display.py no longer runs the export worker and stops on its error.")
+    if len(EXPORT_JOB.findall(text)) != 1:
+        raise LayoutError("qa_display.py has more than one export-worker error handler.")
+
+    def repl(match):
+        indent = match.group("indent")
+        inner = indent + "    "
+        return (
+            f"{indent}env = dict(os.environ,FM27_GAME=str(game),PYTHONDONTWRITEBYTECODE=\"1\")\n"
+            f"{indent}def run(accept=False):\n"
+            f"{inner}run_env=dict(env)\n"
+            f"{inner}if accept:run_env[\"ARENAFM_ACCEPT_UNVERIFIED_RULES\"]=\"1\"\n"
+            f"{inner}return subprocess.run([sys.executable,\"-I\",\"-B\",str(WORKER),str(source),str(original),str(temp),digest],\n"
+            f"{inner}                     env=run_env,capture_output=True,encoding=\"utf-8\",errors=\"replace\",\n"
+            f"{inner}                     creationflags=getattr(subprocess,\"CREATE_NO_WINDOW\",0))\n"
+            f"{indent}job = run()\n"
+            f"{indent}combined=(job.stderr or \"\")+(job.stdout or \"\")\n"
+            f"{indent}if job.returncode and any(text in combined for text in _modified_rules_hook().MISMATCHES):\n"
+            f"{inner}hook=_modified_rules_hook()\n"
+            f"{inner}if not hook.ask_modified_rules(combined):\n"
+            f"{inner}    raise ValueError(hook.decline_message(combined))\n"
+            f"{inner}job=run(True)\n"
+            f"{indent}if job.returncode:\n"
+            f"{inner}detail=(job.stderr or job.stdout).splitlines()\n"
+            f"{inner}raise ValueError(\"Не удалось выгрузить таблицы. \"+(detail[-1] if detail else \"Ошибка экспортёра.\"))\n"
+        )
+
+    text = EXPORT_JOB.sub(repl, text, count=1)
+    match = SUCCESS.search(text)
+    if match and "rulesNotice" not in text[match.start():match.end() + 200]:
+        indent = match.group("indent")
+        text = SUCCESS.sub(
+            f"{indent}prepared=\"Таблицы подготовлены для \"+original.name+\" (\"+rules[\"gameDate\"]+\").\"\n"
+            f"{indent}notice=rules.get(\"rulesNotice\")\n"
+            f"{indent}return prepared+(\" \"+notice if notice else \"\")",
+            text,
+            count=1,
+        )
+    return text
+
+
+def mismatch_line(text):
+    for number, line in enumerate(text.splitlines(), 1):
+        if "The active RPL rules do not match" in line:
+            return f"line {number}: {line.strip()}"
+    return "the audited-rules error string was not found"
+
+
+def apply_release(root, dry_run):
+    publish_path = root / "russia_export" / "publish_rpl_rules.py"
+    worker_path = root / "russia_export" / "worker.py"
+    display_path = root / "qa_display.py"
+    hook_path = root / "russia_export" / HOOK_NAME
+    publish, publish_nl = read_text(publish_path)
+    worker, worker_nl = read_text(worker_path)
+    display, display_nl = read_text(display_path)
+    ours, older = already_patched(publish, worker, display)
+    if ours or older:
+        action = "refresh hook" if ours else "leave the existing prompt"
+        print(f"Already patched ({action}): {root}")
+        if ours and not dry_run:
+            write_text(hook_path, HOOK, "\n")
+            py_compile.compile(str(hook_path), doraise=True)
+        return 0
+    try:
+        patched = {
+            publish_path: (patch_publish(publish), publish_nl),
+            worker_path: (patch_worker(worker), worker_nl),
+            display_path: (patch_display(display), display_nl),
+        }
+    except LayoutError as exc:
+        print(f"Nothing changed in {root}")
+        print(str(exc))
+        print("Current rules check: " + mismatch_line(publish))
+        return 1
+    if dry_run:
+        print(f"Would patch {root}")
+        for path in patched:
+            print(f"  {path.relative_to(root)}")
+        print(f"  russia_export/{HOOK_NAME}")
+        return 0
+    backup = root / "modified-rules-patch-backup"
+    backup.mkdir(exist_ok=True)
+    for path in patched:
+        stored = backup / path.name
+        if not stored.exists():
+            shutil.copy2(path, stored)
+    for path, (text, newline) in patched.items():
+        write_text(path, text, newline)
+    write_text(hook_path, HOOK, "\n")
+    compiled = [*patched, hook_path]
+    try:
+        for path in compiled:
+            py_compile.compile(str(path), doraise=True)
+    except py_compile.PyCompileError as exc:
+        for path, (original, newline) in (
+            (publish_path, (publish, publish_nl)),
+            (worker_path, (worker, worker_nl)),
+            (display_path, (display, display_nl)),
+        ):
+            write_text(path, original, newline)
+        hook_path.unlink(missing_ok=True)
+        print(f"Patch did not compile and was reverted: {exc}")
+        return 1
+    for cache in (root / "__pycache__", root / "russia_export" / "__pycache__"):
+        if not cache.is_dir():
+            continue
+        for stale in cache.glob("publish_rpl_rules*.pyc*"):
+            stale.unlink()
+        for stale in cache.glob("worker*.pyc*"):
+            stale.unlink()
+        for stale in cache.glob("qa_display*.pyc*"):
+            stale.unlink()
+        for stale in cache.glob("modified_rules_hook*.pyc*"):
+            stale.unlink()
+    print(f"Patched {root}")
+    print("Close ArenaFM Manager and open it again, then choose the save.")
+    print("Продолжить continues the export. Отмена leaves the original error.")
+    return 0
+
+EDGE_MARKER = "arenafm-proton-edge-patch"
+EDGE_FLAGS = ("--disable-gpu", "--no-sandbox", "--test-type")
+EDGE_POPEN = re.compile(
+    r"(?P<indent>[ \t]*)return subprocess\.Popen\(\[str\(exe\), \"--app=\" \+ url,\n"
+    r"(?P=indent)    \"--user-data-dir=\" \+ str\(profile\), \"--no-first-run\",\n"
+    r"(?P=indent)    \"--no-default-browser-check\", \"--disable-background-mode\", \"--window-size=1180,820\"\],\n"
+    r"(?P=indent)    creationflags=getattr\(subprocess, \"CREATE_NO_WINDOW\", 0\)\)\n"
+)
+WINE_HOST = (
+    "def wine_host():\n"
+    '    """True when this Windows process is running under Wine or Proton."""\n'
+    "    try:\n"
+    "        import ctypes\n"
+    "        ctypes.WinDLL(\"ntdll\").wine_get_version\n"
+    "        return True\n"
+    "    except (AttributeError, OSError):\n"
+    "        return False\n"
+    "\n\n"
+)
+
+
+def edge_already(text):
+    return "def wine_host(" in text and all(flag in text for flag in EDGE_FLAGS)
+
+
+def patch_edge_text(text):
+    if edge_already(text):
+        return None
+    if not EDGE_POPEN.search(text):
+        raise LayoutError(
+            "arena_window.py no longer launches Edge with the audited --app argument list.")
+    if len(EDGE_POPEN.findall(text)) != 1:
+        raise LayoutError("arena_window.py launches Edge in more than one place.")
+    if "def wine_host(" not in text:
+        updated, count = re.subn(
+            r"(?m)^def open_window\(url\):$",
+            WINE_HOST + "def open_window(url):",
+            text,
+            count=1,
+        )
+        if count != 1:
+            raise LayoutError("arena_window.py has no def open_window(url) for the Proton check.")
+        text = updated
+
+    def repl(match):
+        indent = match.group("indent")
+        inner = indent + "    "
+        return (
+            f"{indent}args = [str(exe), \"--app=\" + url,\n"
+            f"{inner}\"--user-data-dir=\" + str(profile), \"--no-first-run\",\n"
+            f"{inner}\"--no-default-browser-check\", \"--disable-background-mode\", \"--window-size=1180,820\"]\n"
+            f"{indent}# {EDGE_MARKER}: Dawn's D3D11 shared context fails under DXVK and the GPU process crash-loops.\n"
+            f"{indent}if wine_host():\n"
+            f"{inner}args += [\"--disable-gpu\", \"--no-sandbox\", \"--test-type\"]\n"
+            f"{indent}return subprocess.Popen(args,\n"
+            f"{inner}creationflags=getattr(subprocess, \"CREATE_NO_WINDOW\", 0))\n"
+        )
+
+    return EDGE_POPEN.sub(repl, text, count=1)
+
+
+def apply_edge(root, dry_run):
+    path = root / "arena_window.py"
+    if not path.is_file():
+        print(f"Proton Edge window: no arena_window.py in {root}")
+        return 1
+    text, newline = read_text(path)
+    try:
+        patched = patch_edge_text(text)
+    except LayoutError as exc:
+        print(f"Proton Edge window: nothing changed in {root}")
+        print(str(exc))
+        return 1
+    if patched is None:
+        print(f"Proton Edge window: already patched: {root}")
+        return 0
+    if dry_run:
+        print(f"Proton Edge window: would patch {path}")
+        return 0
+    backup = root / "proton-edge-patch-backup"
+    backup.mkdir(exist_ok=True)
+    stored = backup / path.name
+    if not stored.exists():
+        shutil.copy2(path, stored)
+    write_text(path, patched, newline)
+    try:
+        py_compile.compile(str(path), doraise=True)
+    except py_compile.PyCompileError as exc:
+        write_text(path, text, newline)
+        print(f"Proton Edge window: patch did not compile and was reverted: {exc}")
+        return 1
+    cache = root / "__pycache__"
+    if cache.is_dir():
+        for stale in cache.glob("arena_window*.pyc*"):
+            stale.unlink()
+    print(f"Proton Edge window: patched {path}")
+    print("Close ArenaFM Manager and open it again.")
+    return 0
+
+
+
+ASSERT_PLAIN_OLD = """def assert_plain(p):
+ p=Path(p).absolute()
+ for x in (p,*p.parents):
+  if not os.path.lexists(x):continue
+  kind=recovery.path_kind_at(x)
+  if kind=='offline':raise RuntimeError('Файл или папка OneDrive/облака ещё не загружены на устройство. Выберите «Всегда хранить на этом устройстве» и дождитесь синхронизации: '+str(x))
+  if x.is_symlink() or kind!='plain':raise RuntimeError('Связанный путь: '+str(x))
+ return p
+"""
+
+ASSERT_PLAIN_NEW = """_MOUNT_POINT=0xA0000003
+def _wine_host():
+ try:
+  import ctypes
+  ctypes.WinDLL("ntdll").wine_get_version
+  return True
+ except (AttributeError,OSError):
+  return False
+def assert_plain(p):
+ p=Path(p).absolute()
+ for x in (p,*p.parents):
+  if not os.path.lexists(x):continue
+  st=x.lstat()
+  kind=recovery.path_kind_at(x)
+  if kind=='offline':raise RuntimeError('Файл или папка OneDrive/облака ещё не загружены на устройство. Выберите «Всегда хранить на этом устройстве» и дождитесь синхронизации: '+str(x))
+  # Proton's Z: drive reports each Linux mount, including a Btrfs subvolume, as a volume mount.
+  if (x.is_symlink() or kind!='plain') and not (_wine_host() and str(x)[0:2].upper()=='Z:' and getattr(st,"st_reparse_tag",0)==_MOUNT_POINT):
+   raise RuntimeError('Связанный путь: '+str(x))
+ return p
+"""
+
+FULL_HISTORY_OLD = """def full_history(game):
+ # A parked proxy or full-install ledger requires the legacy uninstall path;
+ # never re-enable unknown DLLs by installing the Names loader over it.
+ return any(os.path.lexists(c().assert_plain(game/rel)) for rel in (".arenafm/installation.json",".arenafm/safe-loader.json"))
+"""
+
+FULL_HISTORY_NEW = """def full_history(game):
+ # A parked proxy or full-install ledger requires the legacy uninstall path;
+ # never re-enable unknown DLLs by installing the Names loader over it.
+ # A receipt that already says the old install was removed is not that ledger.
+ if os.path.lexists(c().assert_plain(game/".arenafm/safe-loader.json")):return True
+ ledger=game/".arenafm/installation.json"
+ if not os.path.lexists(c().assert_plain(ledger)):return False
+ try:data=json.loads(ledger.read_text(encoding="utf-8-sig"))
+ except (OSError,ValueError):return True
+ settings=data.get("settings") if isinstance(data,dict) else None
+ if isinstance(settings,dict) and settings.get("removed") is True and data.get("files")=={}:return False
+ return True
+"""
+
+LOADER_GATE_OLD = (
+    'if(loaderBlocked()&&installActions.has(action)){showLoader();return;}',
+    'const needsLoader=loaderBlocked()&&x.cta==="Установить";',
+)
+LOADER_GATE_NEW = (
+    'if(loaderBlocked()&&action!=="russia-setup"&&installActions.has(action)){showLoader();return;}',
+    'const needsLoader=loaderBlocked()&&x.id!=="russia"&&x.cta==="Установить";',
+)
+
+MANAGER = Path("/srv/games/mods/Football Manager 27/ArenaFM Manager")
+PROTON = Path.home() / ".local/share/Steam/compatibilitytools.d/GE-Proton10-34/proton"
+STEAM = Path.home() / ".local/share/Steam"
+PREFIX = Path("/srv/games/steam/steamapps/compatdata/4530370")
+APPID = "4530370"
+
+
+def backup_once(root, folder, path):
+    backup = root / folder
+    backup.mkdir(exist_ok=True)
+    stored = backup / path.name
+    if not stored.exists():
+        shutil.copy2(path, stored)
+
+
+def drop_cache(root, stem):
+    cache = root / "__pycache__"
+    if cache.is_dir():
+        for stale in cache.glob(stem + "*.pyc*"):
+            stale.unlink()
+
+
+def replace_once(text, old, new, label):
+    if new in text:
+        return text, False
+    count = text.count(old)
+    if count != 1:
+        raise LayoutError(label)
+    return text.replace(old, new, 1), True
+
+
+def apply_python_swap(root, name, old, new, folder, stem, label):
+    path = root / name
+    if not path.is_file():
+        print(f"{label}: no {name} in {root}")
+        return 1
+    text, newline = read_text(path)
+    try:
+        patched, changed = replace_once(text, old, new, f"{label}: {name} no longer has the expected code. Nothing changed.")
+    except LayoutError as exc:
+        print(str(exc))
+        return 1
+    if not changed:
+        print(f"{label}: already patched: {path}")
+        return 0
+    backup_once(root, folder, path)
+    write_text(path, patched, newline)
+    try:
+        py_compile.compile(str(path), doraise=True)
+    except py_compile.PyCompileError as exc:
+        write_text(path, text, newline)
+        print(f"{label}: patch did not compile and was reverted: {exc}")
+        return 1
+    drop_cache(root, stem)
+    print(f"{label}: patched {path}")
+    return 0
+
+
+def apply_mount(root, dry_run):
+    path = root / "manager_core.py"
+    if not path.is_file():
+        print(f"Z: mount points: no manager_core.py in {root}")
+        return 1
+    text, newline = read_text(path)
+    if "_MOUNT_POINT=0xA0000003" in text and "st_reparse_tag" in text:
+        print(f"Z: mount points: already patched: {path}")
+        return 0
+    if text.count(ASSERT_PLAIN_OLD) != 1:
+        print("Z: mount points: manager_core.py assert_plain no longer matches. Nothing changed.")
+        return 1
+    if dry_run:
+        print(f"Z: mount points: would patch {path}")
+        return 0
+    return apply_python_swap(root, "manager_core.py", ASSERT_PLAIN_OLD, ASSERT_PLAIN_NEW,
+                             "proton-z-mount-backup", "manager_core", "Z: mount points")
+
+
+def apply_history(root, dry_run):
+    path = root / "windows_rules_only.py"
+    if not path.is_file():
+        print(f"Removed Russia receipt: no windows_rules_only.py in {root}")
+        return 1
+    text, _newline = read_text(path)
+    if 'settings.get("removed") is True and data.get("files")=={}' in text:
+        print(f"Removed Russia receipt: already patched: {path}")
+        return 0
+    if text.count(FULL_HISTORY_OLD) != 1:
+        print("Removed Russia receipt: full_history no longer matches. Nothing changed.")
+        return 1
+    if dry_run:
+        print(f"Removed Russia receipt: would patch {path}")
+        return 0
+    return apply_python_swap(root, "windows_rules_only.py", FULL_HISTORY_OLD, FULL_HISTORY_NEW,
+                             "removed-russia-receipt-backup", "windows_rules_only", "Removed Russia receipt")
+
+
+def apply_loader_gate(root, dry_run):
+    path = root / "index.html"
+    if not path.is_file():
+        print(f"Russia install button: no index.html in {root}")
+        return 1
+    text, newline = read_text(path)
+    if all(item in text for item in LOADER_GATE_NEW):
+        print(f"Russia install button: already patched: {path}")
+        return 0
+    if any(text.count(item) != 1 for item in LOADER_GATE_OLD):
+        print("Russia install button: index.html no longer matches. Nothing changed.")
+        return 1
+    if dry_run:
+        print(f"Russia install button: would patch {path}")
+        return 0
+    patched = text
+    for old, new in zip(LOADER_GATE_OLD, LOADER_GATE_NEW):
+        patched = patched.replace(old, new, 1)
+    backup_once(root, "russia-loader-gate-backup", path)
+    write_text(path, patched, newline)
+    print(f"Russia install button: patched {path}")
+    return 0
+
+
+def apply_patches(target=MANAGER):
+    try:
+        root = release_dir(target)
+    except LayoutError as exc:
+        print(str(exc))
+        return 1
+    print(f"Personal patches: {root}")
+    results = [
+        apply_release(root, False),
+        apply_edge(root, False),
+        apply_mount(root, False),
+        apply_history(root, False),
+        apply_loader_gate(root, False),
+    ]
+    if any(results):
+        print("One or more patches were not applied. Files that did not match were left unchanged.")
+        return 1
+    print("Close ArenaFM Manager if it is open, then start it again.")
+    return 0
+
+
+def start_manager():
+    exe = MANAGER / "ArenaFM-Manager.exe"
+    missing = [str(path) for path in (exe, PROTON, PREFIX) if not path.exists()]
+    if missing:
+        print("Cannot start ArenaFM Manager. Missing:")
+        for path in missing:
+            print("  " + path)
+        return 1
+    env = os.environ.copy()
+    env["STEAM_COMPAT_DATA_PATH"] = str(PREFIX)
+    env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(STEAM)
+    env["STEAM_COMPAT_APP_ID"] = APPID
+    env["SteamAppId"] = APPID
+    os.chdir(MANAGER)
+    os.execvpe(str(PROTON), [str(PROTON), "run", str(exe)], env)
+
+
+def usage():
+    print("usage: python modify-arenafm-mod-fm27 apply-patches [manager-folder]")
+    print("       python modify-arenafm-mod-fm27 start-manager")
+
+
+def main():
+    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ("apply-patches", "start-manager"):
+        usage()
+        return 2
+    if sys.argv[1] == "start-manager":
+        if len(sys.argv) != 2:
+            usage()
+            return 2
+        return start_manager()
+    target = Path(sys.argv[2]) if len(sys.argv) == 3 else MANAGER
+    return apply_patches(target)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
